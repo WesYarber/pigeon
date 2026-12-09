@@ -23,7 +23,6 @@ import json
 import os
 import re
 import secrets
-import shutil
 import threading
 import time
 from http import HTTPStatus
@@ -73,6 +72,34 @@ def token_ok(expected_hash: str, presented: str) -> bool:
     if not presented:
         return False
     return hmac.compare_digest(expected_hash, sha256_hex(presented))
+
+
+# Download progress, in memory only: (inbox, item) -> {"served", "total", "received", "t"}.
+# "served" is what the relay has written so far; "received" is what the receiving
+# device says it has (more accurate behind proxies). Senders see it in receipts.
+_progress = {}
+_progress_lock = threading.Lock()
+PROGRESS_FRESH = 20  # seconds a progress report counts as "still downloading"
+
+
+def note_progress(inbox_id, item_id, **kw):
+    with _progress_lock:
+        p = _progress.setdefault((inbox_id, item_id), {"served": 0, "total": 0, "received": None})
+        p.update(kw)
+        p["t"] = time.time()
+        if len(_progress) > 10000:  # stale entries from items that were never deleted
+            cutoff = time.time() - 3600
+            for k in [k for k, v in _progress.items() if v["t"] < cutoff]:
+                del _progress[k]
+
+
+def download_fraction(inbox_id, item_id):
+    with _progress_lock:
+        p = _progress.get((inbox_id, item_id))
+        if not p or time.time() - p["t"] > PROGRESS_FRESH or not p["total"]:
+            return None
+        got = p["received"] if p["received"] is not None else p["served"]
+        return max(0.0, min(1.0, got / p["total"]))
 
 
 def list_items(inbox_id: str):
@@ -204,7 +231,8 @@ class Handler(BaseHTTPRequestHandler):
             for i in ids:
                 done = items_dir / f"{i}.done"
                 if (items_dir / f"{i}.bin").exists():
-                    receipts[i] = {"state": "waiting"}
+                    frac = download_fraction(parts[2], i)
+                    receipts[i] = {"state": "waiting"} if frac is None else {"state": "downloading", "progress": round(frac, 3)}
                 elif done.exists():
                     receipts[i] = {"state": "delivered", "at": int(done.stat().st_mtime)}
                 else:
@@ -244,13 +272,19 @@ class Handler(BaseHTTPRequestHandler):
                 p = inbox_dir(parts[2]) / "items" / f"{parts[4]}.bin"
                 if not p.exists():
                     return self.fail(HTTPStatus.NOT_FOUND, "not found")
+                total = p.stat().st_size
                 self.send_response(200)
                 self.send_header("Content-Type", "application/octet-stream")
-                self.send_header("Content-Length", str(p.stat().st_size))
+                self.send_header("Content-Length", str(total))
                 self.security_headers()
                 self.end_headers()
+                served = 0
+                note_progress(parts[2], parts[4], served=0, total=total, received=None)
                 with p.open("rb") as f:
-                    shutil.copyfileobj(f, self.wfile)
+                    while chunk := f.read(256 * 1024):
+                        self.wfile.write(chunk)
+                        served += len(chunk)
+                        note_progress(parts[2], parts[4], served=served, total=total)
                 return
         self.fail(HTTPStatus.NOT_FOUND, "not found")
 
@@ -276,6 +310,23 @@ class Handler(BaseHTTPRequestHandler):
             (d / "items").mkdir(parents=True, exist_ok=True)
             (d / "inbox.json").write_text(json.dumps({"sendHash": send_hash, "recvHash": recv_hash, "created": int(time.time())}))
             return self.send_json(201, {"ok": True})
+
+        # The receiving device reports how much of an item it has downloaded.
+        if len(parts) == 6 and parts[1] == "inboxes" and parts[3] == "items" and ID_RE.match(parts[4]) and parts[5] == "progress":
+            inbox = load_inbox(parts[2])
+            if not inbox or not token_ok(inbox["recvHash"], self.headers.get("X-Recv-Token", "")):
+                return self.fail(HTTPStatus.NOT_FOUND, "not found")
+            body = self.read_body(256)
+            if body is None:
+                return
+            try:
+                req = json.loads(body)
+                received, total = int(req["received"]), int(req["total"])
+            except (ValueError, KeyError, TypeError):
+                return self.fail(HTTPStatus.BAD_REQUEST, "bad request")
+            if total > 0 and (inbox_dir(parts[2]) / "items" / f"{parts[4]}.bin").exists():
+                note_progress(parts[2], parts[4], received=max(0, min(received, total)), total=total)
+            return self.send_json(200, {"ok": True})
 
         # Drop an encrypted item into an inbox.
         if len(parts) == 4 and parts[1] == "inboxes" and parts[3] == "items":
@@ -330,6 +381,8 @@ class Handler(BaseHTTPRequestHandler):
                 (items_dir / f"{parts[4]}.done").touch()  # delivery receipt; swept after the TTL
             except FileNotFoundError:
                 pass
+            with _progress_lock:
+                _progress.pop((parts[2], parts[4]), None)
             return self.send_json(200, {"ok": True})
         self.fail(HTTPStatus.NOT_FOUND, "not found")
 

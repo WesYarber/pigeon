@@ -58,6 +58,8 @@ final class Receiver: ObservableObject {
 
     @Published private(set) var config: InboxConfig?
     @Published private(set) var status: Status = .off
+    /// A big item downloading right now (shown with a progress bar in Recent).
+    @Published private(set) var incoming: TransferItem?
     private(set) var key: ReceiverKey?
     /// The post-quantum (ML-KEM-1024) half of the key, on iOS 26 and later.
     private(set) var pqKey: PQKey?
@@ -206,13 +208,25 @@ final class Receiver: ObservableObject {
             r.cachePolicy = .reloadIgnoringLocalCacheData
             return r
         }
-        struct List: Decodable { struct Item: Decodable { let id: String }; let items: [Item] }
+        struct List: Decodable { struct Item: Decodable { let id: String; let size: Int64? }; let items: [Item] }
         let (data, resp) = try await URLSession.shared.data(for: request("inboxes/\(cfg.inbox)/items?wait=\(wait)", timeout: TimeInterval(wait + 15)))
         guard (resp as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
         var saved = 0
         for item in try JSONDecoder().decode(List.self, from: data).items {
-            let (blob, r2) = try await URLSession.shared.data(for: request("inboxes/\(cfg.inbox)/items/\(item.id)", timeout: 300))
-            guard (r2 as? HTTPURLResponse)?.statusCode == 200 else { continue }
+            // Big items get a progress bar here, and the sender sees it too.
+            let req = request("inboxes/\(cfg.inbox)/items/\(item.id)", timeout: 300)
+            let reporter = ProgressReporter(itemURL: req.url!, recvToken: cfg.recvToken)
+            let show = (item.size ?? 0) >= TransferItem.minimumSize
+            if show { incoming = TransferItem(id: item.id, direction: .down, title: "Incoming file", peer: nil, progress: 0, total: item.size ?? 0) }
+            defer { if show { incoming = nil } }
+            let (blob, r2) = try await HTTP.download(req) { got, total in
+                reporter.report(got, of: total)
+                guard show else { return }
+                Task { @MainActor in
+                    if self.incoming?.id == item.id { self.incoming?.progress = total > 0 ? Double(got) / Double(total) : nil }
+                }
+            }
+            guard r2.statusCode == 200 else { continue }
             if let payload = try? Envelope.open(blob, with: key, pq: pqKey), let (summary, entry) = await handle(payload) {
                 saved += 1
                 SentLog().add(entry) // shows in Recent (the app reloads it when told below)

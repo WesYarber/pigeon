@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 struct HomeView: View {
     @ObservedObject var model: AppModel
     @ObservedObject private var log: SentLog
+    @ObservedObject private var receiver = Receiver.shared
     @State private var photos: [PhotosPickerItem] = []
     @State private var pickingFiles = false
     @State private var adding = false
@@ -96,7 +97,7 @@ struct HomeView: View {
                 Task { await sendPasted(providers) }
             }
             if let p = model.progress {
-                ProgressView(value: p) { Text("Sending \(model.sendingTitle)…").lineLimit(1) }
+                ProgressView(value: p) { Text("Sending \(model.sendingTitle)…").lineLimit(1) } currentValueLabel: { Text("\(Int(p * 100))%").monospacedDigit() }
             }
         } footer: {
             Text("Tip: in other apps, use the Share button and pick Pigeon.")
@@ -124,7 +125,7 @@ struct HomeView: View {
                     .frame(maxWidth: .infinity)
                     dropZone
                     if let p = model.progress {
-                        ProgressView(value: p) { Text("Sending \(model.sendingTitle)…").lineLimit(1) }
+                        ProgressView(value: p) { Text("Sending \(model.sendingTitle)…").lineLimit(1) } currentValueLabel: { Text("\(Int(p * 100))%").monospacedDigit() }
                     }
                     Text("Tip: open Files or Photos next to Pigeon and drag things onto the drop zone, or use any app's Share button.")
                         .font(.footnote).foregroundStyle(.secondary)
@@ -204,7 +205,15 @@ struct HomeView: View {
             if log.items.isEmpty {
                 Text("Things you send show up here.").foregroundStyle(.secondary)
             }
-            ForEach(log.items) { SentRow(item: $0) }
+            if let t = receiver.incoming {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("Receiving a file", systemImage: "arrow.down.circle.fill").foregroundStyle(.green)
+                    if let p = t.progress { ProgressView(value: p) } else { ProgressView().progressViewStyle(.linear) }
+                    Text(t.detail).font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                }
+                .padding(.vertical, 4)
+            }
+            ForEach(log.items) { SentRow(item: $0, downloading: model.downloadProgress[$0.id]) }
         }
     }
 
@@ -284,6 +293,8 @@ struct PickedFile: Transferable {
 
 struct SentRow: View {
     let item: SentItem
+    /// How far the Mac has downloaded it, while it's downloading.
+    var downloading: Double? = nil
     @Environment(\.openURL) private var openURL
     @State private var copied = false
 
@@ -314,6 +325,7 @@ struct SentRow: View {
                         status
                     }
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    if let p = downloading { ProgressView(value: p).padding(.top, 2) }
                 }
             }
         }
@@ -334,6 +346,8 @@ struct SentRow: View {
             badge("Delivered", "checkmark.circle.fill").foregroundStyle(.green)
         } else if item.undelivered == true {
             badge("Not delivered", "exclamationmark.circle.fill").foregroundStyle(.orange)
+        } else if let p = downloading {
+            badge("Mac downloading \(Int(p * 100))%", "arrow.down.circle")
         } else if item.relayId != nil, Date().timeIntervalSince(item.ts) > 10 {
             badge("Waiting…", "clock")
         }

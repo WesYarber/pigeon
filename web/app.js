@@ -160,9 +160,18 @@ function logRow(label) {
   const status = document.createElement("span");
   status.className = "muted";
   status.textContent = "Encrypting…";
-  li.append(name, status);
+  const bar = document.createElement("progress");
+  bar.max = 1;
+  bar.hidden = true;
+  li.append(name, status, bar);
   log.prepend(li);
-  return (text, cls) => { status.textContent = text; status.className = cls || "muted"; };
+  // frac: 0…1 shows the bar; undefined hides it.
+  return (text, cls, frac) => {
+    status.textContent = text;
+    status.className = cls || "muted";
+    bar.hidden = frac === undefined;
+    if (frac !== undefined) bar.value = frac;
+  };
 }
 
 function upload(blob, onProgress) {
@@ -172,7 +181,7 @@ function upload(blob, onProgress) {
     xhr.setRequestHeader("X-Send-Token", pairing.sendToken);
     xhr.setRequestHeader("Content-Type", "application/octet-stream");
     xhr.upload.onprogress = (e) => e.lengthComputable && onProgress(e.loaded / e.total);
-    xhr.onload = () => (xhr.status === 201 ? resolve() : reject(new Error(
+    xhr.onload = () => (xhr.status === 201 ? resolve(JSON.parse(xhr.responseText || "{}").id) : reject(new Error(
       xhr.status === 404 ? "Pairing rejected. Re-pair from the Mac." :
       xhr.status === 413 ? "Too large" : `Server error ${xhr.status}`)));
     xhr.onerror = () => reject(new Error("Network error"));
@@ -188,14 +197,37 @@ async function send(header, body, label) {
     const sealed = pairing.kemHash && await browserHasMLKEM()
       ? await sealHybrid(pairing.pub, await macKemKey(pairing), pairing.kemHash, frame(header, body))
       : await seal(pairing.pub, frame(header, body));
-    set("Uploading…");
-    await upload(new Blob([sealed]), (f) => set(`Uploading ${Math.round(f * 100)}%`));
+    set("Uploading…", "muted", 0);
+    const id = await upload(new Blob([sealed]), (f) => set(`Uploading ${Math.round(f * 100)}%`, "muted", f));
     set("Sent ✓", "ok");
+    if (id) watchDelivery(id, set);
     return true;
   } catch (e) {
     set(e.message || "Failed", "err");
     return false;
   }
+}
+
+// After sending, follow the item on the relay: the Mac's download progress, then "Delivered".
+async function watchDelivery(id, set) {
+  const p = pairing;
+  const started = Date.now();
+  let downloading = false;
+  while (Date.now() - started < 120000 || downloading) {
+    await new Promise((r) => setTimeout(r, 1000));
+    let receipt;
+    try {
+      const r = await fetch(`api/inboxes/${p.inbox}/receipts?ids=${id}`, { headers: { "X-Send-Token": p.sendToken }, cache: "no-store" });
+      if (!r.ok) return; // an older relay without receipts
+      receipt = (await r.json()).receipts[id];
+    } catch { continue; } // offline for a moment
+    if (!receipt) return;
+    downloading = receipt.state === "downloading";
+    if (downloading) set(`Mac downloading ${Math.round((receipt.progress || 0) * 100)}%`, "muted", receipt.progress || 0);
+    else if (receipt.state === "delivered") return set("Delivered ✓", "ok");
+    else if (receipt.state === "gone") return set("Sent ✓", "ok");
+  }
+  set("Sent ✓ · waiting for the Mac", "ok");
 }
 
 async function sendText(text) {

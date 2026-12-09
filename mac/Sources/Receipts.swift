@@ -29,6 +29,23 @@ extension AppDelegate {
         Task {
             if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
             await checkReceipts()
+            if !downloadProgress.isEmpty { watchDeliveries() } // the other device woke up and is downloading
+        }
+    }
+
+    /// Right after sending, and while the other device is downloading, ask every
+    /// second so Recent can show its progress; otherwise the 20-second timer is enough.
+    func watchDeliveries() {
+        guard !watchingDeliveries else { return }
+        watchingDeliveries = true
+        Task {
+            defer { watchingDeliveries = false }
+            while true {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                await checkReceipts()
+                let recent = Date().addingTimeInterval(-120)
+                guard !downloadProgress.isEmpty || pendingDeliveries.contains(where: { $0.ts > recent }) else { return }
+            }
         }
     }
 
@@ -41,13 +58,14 @@ extension AppDelegate {
     }
 
     private struct ReceiptResponse: Decodable {
-        struct Receipt: Decodable { let state: String; let at: Double? }
+        struct Receipt: Decodable { let state: String; let at: Double?; let progress: Double? }
         let receipts: [String: Receipt]
         let ttlHours: Double?
     }
 
     func checkReceipts() async {
         let pending = pendingDeliveries
+        if pending.isEmpty, !downloadProgress.isEmpty { downloadProgress = [:] }
         guard !pending.isEmpty, !checkingReceipts else { return }
         checkingReceipts = true
         defer { checkingReceipts = false }
@@ -76,6 +94,7 @@ extension AppDelegate {
             let ttl = (r.ttlHours ?? 72) * 3600
             for e in entries {
                 guard let id = e.relayId, let receipt = r.receipts[id] else { continue }
+                if receipt.state != "downloading", downloadProgress[e.id] != nil { downloadProgress[e.id] = nil }
                 switch receipt.state {
                 case "delivered":
                     let at = receipt.at.map { Date(timeIntervalSince1970: $0) } ?? Date()
@@ -95,6 +114,9 @@ extension AppDelegate {
                         // receipts existed. Nothing to report; stop tracking it.
                         history.update(e.id) { $0.relayId = nil }
                     }
+                case "downloading":
+                    downloadProgress[e.id] = receipt.progress ?? 0
+                    continue
                 default:
                     break // still waiting
                 }

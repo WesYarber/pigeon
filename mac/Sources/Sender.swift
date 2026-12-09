@@ -145,6 +145,32 @@ enum Outgoing {
     case pair(String)
 }
 
+extension Outgoing {
+    /// Files get a progress bar; text and pairing don't.
+    var transferTitle: String? {
+        switch self {
+        case .file(let url): return url.lastPathComponent
+        case .data(let d, let name, _): return d.count >= TransferItem.minimumSize ? name : nil
+        default: return nil
+        }
+    }
+
+    var transferSize: Int64 {
+        switch self {
+        case .file(let url): return Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        case .data(let d, _, _): return Int64(d.count)
+        default: return 0
+        }
+    }
+}
+
+extension AppDelegate {
+    func updateTransfer(_ id: String, _ change: (inout TransferItem) -> Void) {
+        guard let i = transfers.firstIndex(where: { $0.id == id }) else { return }
+        change(&transfers[i])
+    }
+}
+
 extension AppDelegate {
     static let concealedTypes: Set<String> = [
         "org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType",
@@ -175,12 +201,22 @@ extension AppDelegate {
         Task {
             for item in items {
                 sendingCount += 1
-                defer { sendingCount -= 1 }
+                // Files get a progress bar while they upload.
+                let tid = UUID().uuidString
+                if let title = item.transferTitle {
+                    transfers.append(TransferItem(id: tid, direction: .up, title: title, peer: dest.name, progress: nil, total: item.transferSize))
+                }
+                defer {
+                    sendingCount -= 1
+                    transfers.removeAll { $0.id == tid }
+                }
                 do {
-                    let label = try await upload(item, to: dest)
+                    let label = try await upload(item, to: dest) { [weak self] p in
+                        Task { @MainActor in self?.updateTransfer(tid) { $0.progress = p } }
+                    }
                     if case .pair = item { continue }
                     flashIcon("paperplane.fill")
-                    checkReceiptsSoon(after: 3)
+                    watchDeliveries()
                     showToast("Sent to \(dest.name)")
                     notify("Sent to \(dest.name)", label)
                 } catch {
@@ -191,15 +227,16 @@ extension AppDelegate {
         }
     }
 
-    private func upload(_ item: Outgoing, to dest: Destination) async throws -> String {
-        let (label, entry) = try await Self.deliver(item, to: dest, from: deviceName)
+    private func upload(_ item: Outgoing, to dest: Destination, progress: @escaping @Sendable (Double) -> Void) async throws -> String {
+        let (label, entry) = try await Self.deliver(item, to: dest, from: deviceName, progress: progress)
         if let entry { history.add(entry) }
         return label
     }
 
     /// Encrypts one item to `dest` and posts it to its relay. Returns a label for
     /// messages and the history entry to record. Shared with the `pigeon` command.
-    nonisolated static func deliver(_ item: Outgoing, to dest: Destination, from deviceName: String) async throws -> (label: String, entry: Entry?) {
+    nonisolated static func deliver(_ item: Outgoing, to dest: Destination, from deviceName: String,
+                                    progress: @escaping @Sendable (Double) -> Void = { _ in }) async throws -> (label: String, entry: Entry?) {
         var header: [String: Any] = ["v": 1, "ts": Date().timeIntervalSince1970 * 1000, "from": deviceName]
         let body: Data
         let label: String
@@ -244,8 +281,8 @@ extension AppDelegate {
         req.httpMethod = "POST"
         req.setValue(dest.sendToken, forHTTPHeaderField: "X-Send-Token")
         req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-        let (data, resp) = try await URLSession.shared.upload(for: req, from: sealed)
-        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        let (data, resp) = try await HTTP.upload(req, from: sealed, progress: progress)
+        let code = resp.statusCode
         guard code == 201 else {
             throw NSError(domain: "Pigeon", code: code, userInfo: [NSLocalizedDescriptionKey:
                 code == 404 ? "\(dest.name)'s pairing changed. Add it again." :

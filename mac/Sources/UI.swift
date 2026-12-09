@@ -37,6 +37,7 @@ struct PopoverView: View {
                 if app.config == nil { receivingOffBanner }
                 ForEach(app.pairRequests) { PairRequestCard(request: $0, app: app) }
                 dropZone
+                ForEach(app.transfers) { TransferRow(item: $0) }
             }
             .padding(12)
             if !app.history.entries.isEmpty {
@@ -51,6 +52,7 @@ struct PopoverView: View {
         .overlay(alignment: .bottom) { toast }
         .animation(.easeOut(duration: 0.18), value: app.toast)
         .animation(.easeOut(duration: 0.18), value: app.pairRequests.count)
+        .animation(.easeOut(duration: 0.18), value: app.transfers.count)
     }
 
     // MARK: Header
@@ -328,9 +330,44 @@ struct PairRequestCard: View {
 
 // MARK: - History row
 
-/// "· Delivered" / "· Waiting…" / "· Not delivered" after a sent item.
+/// A file uploading from or downloading to this Mac.
+struct TransferRow: View {
+    let item: TransferItem
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: item.direction == .up ? "arrow.up.circle.fill" : "arrow.down.circle.fill")
+                .font(.system(size: 20))
+                .foregroundStyle(item.direction == .up ? Color.accentColor : .green)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 4) {
+                    Text(item.title).font(.callout).lineLimit(1).truncationMode(.middle)
+                    if let peer = item.peer {
+                        Text("→ \(peer)").font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                    if let p = item.progress {
+                        Text("\(Int(p * 100))%").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    }
+                }
+                if let p = item.progress {
+                    ProgressView(value: p).progressViewStyle(.linear).controlSize(.small)
+                } else {
+                    ProgressView().progressViewStyle(.linear).controlSize(.small)
+                }
+                Text(item.detail).font(.caption).foregroundStyle(.secondary).monospacedDigit()
+            }
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.05)))
+        .transition(.opacity)
+    }
+}
+
+/// "· Delivered" / "· Downloading 40%" / "· Waiting…" / "· Not delivered" after a sent item.
 struct DeliveryBadge: View {
     let entry: Entry
+    var downloading: Double? = nil
 
     var body: some View {
         if entry.delivered != nil {
@@ -339,6 +376,9 @@ struct DeliveryBadge: View {
         } else if entry.undelivered == true {
             Label("Not delivered", systemImage: "exclamationmark.circle.fill").labelStyle(Inline(tint: .orange))
                 .help("It expired on the relay before the other Mac came online. Send it again.")
+        } else if let p = downloading {
+            Label("Downloading \(Int(p * 100))%", systemImage: "arrow.down.circle").labelStyle(Inline(tint: .accentColor))
+                .help("The other device is downloading it")
         } else if entry.relayId != nil, Date().timeIntervalSince(entry.ts) > 10 {
             Label("Waiting…", systemImage: "clock").labelStyle(Inline(tint: .secondary))
                 .help("On the relay, waiting for the other Mac to come online")
@@ -394,7 +434,7 @@ struct HistoryRow: View {
                     Image(systemName: sent ? "arrow.up.right" : "arrow.down.left")
                         .font(.system(size: 8, weight: .bold))
                     Text("\(sent ? "To" : "From") \(who) · \(ago(entry.ts))")
-                    if sent { DeliveryBadge(entry: entry) }
+                    if sent { DeliveryBadge(entry: entry, downloading: app.downloadProgress[entry.id]) }
                 }
                 .font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
@@ -411,6 +451,13 @@ struct HistoryRow: View {
         }
         .padding(.horizontal, 8)
         .frame(height: Self.height)
+        .overlay(alignment: .bottom) {
+            // The receiving device's download, as a thin bar along the row.
+            if sent, let p = app.downloadProgress[entry.id] {
+                ProgressView(value: p).progressViewStyle(.linear).controlSize(.mini)
+                    .padding(.horizontal, 48).padding(.bottom, 1)
+            }
+        }
         .background(RoundedRectangle(cornerRadius: 8).fill(hover ? Color.primary.opacity(0.07) : .clear))
         .contentShape(Rectangle())
         .onHover { hover = $0 }

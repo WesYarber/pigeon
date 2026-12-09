@@ -253,6 +253,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     @Published var destinations = Destination.load()
     @Published var pairRequests: [PairRequest] = []
     @Published var sendingCount = 0
+    /// Uploads from and downloads to this Mac, shown with progress bars in the popover.
+    @Published var transfers: [TransferItem] = []
+    /// How far the other device has downloaded things this Mac sent (history entry id → 0…1).
+    @Published var downloadProgress: [String: Double] = [:]
+    var watchingDeliveries = false
     @Published var toast: String?
     var pollTask: Task<Void, Never>?
     var lastChangeCount = 0
@@ -846,13 +851,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         return r
     }
 
-    struct ItemList: Decodable { struct Item: Decodable { let id: String }; let items: [Item] }
+    struct ItemList: Decodable { struct Item: Decodable { let id: String; let size: Int64? }; let items: [Item] }
 
     func pollOnce(_ cfg: Config, _ key: ReceiverKey, wait: Int) async throws {
         let (data, resp) = try await URLSession.shared.data(for: request(cfg, "inboxes/\(cfg.inbox)/items?wait=\(wait)", timeout: 40))
         try check(resp)
         for item in try JSONDecoder().decode(ItemList.self, from: data).items {
-            let (blob, r2) = try await URLSession.shared.data(for: request(cfg, "inboxes/\(cfg.inbox)/items/\(item.id)", timeout: 300))
+            // Anything big gets a progress bar here, and the sender sees it too.
+            let req = request(cfg, "inboxes/\(cfg.inbox)/items/\(item.id)", timeout: 300)
+            let reporter = ProgressReporter(itemURL: req.url!, recvToken: cfg.recvToken)
+            let show = (item.size ?? 0) >= TransferItem.minimumSize
+            let tid = UUID().uuidString
+            if show {
+                transfers.append(TransferItem(id: tid, direction: .down, title: "Incoming file", peer: nil,
+                                              progress: 0, total: item.size ?? 0))
+            }
+            defer { if show { transfers.removeAll { $0.id == tid } } }
+            let (blob, r2) = try await HTTP.download(req) { [weak self] got, total in
+                reporter.report(got, of: total)
+                guard show else { return }
+                Task { @MainActor in
+                    self?.updateTransfer(tid) { $0.progress = total > 0 ? Double(got) / Double(total) : nil }
+                }
+            }
             try check(r2)
             do {
                 handle(try Envelope.open(blob, with: key, pq: PQKey.current))

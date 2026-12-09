@@ -28,6 +28,8 @@ targets:
       - path: ../mac/Sources/Crypto.swift   # the exact encryption the Mac uses
       - path: ../mac/Sources/FileKinds.swift
         group: Shared
+      - path: ../mac/Sources/Transfer.swift
+        group: Shared
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: net.wesyarber.pigeon.ios
@@ -64,6 +66,8 @@ targets:
       - Shared
       - path: ../mac/Sources/Crypto.swift
       - path: ../mac/Sources/FileKinds.swift
+        group: Shared
+      - path: ../mac/Sources/Transfer.swift
         group: Shared
     settings:
       base:

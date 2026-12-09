@@ -34,6 +34,9 @@ final class AppModel: ObservableObject {
     @Published var progress: Double?      // non-nil while sending
     @Published var sendingTitle = ""
     @Published var message: String?       // last error or "Sent", shown briefly
+    /// How far the Mac has downloaded things sent from here (sent item id → 0…1).
+    @Published var downloadProgress: [String: Double] = [:]
+    private var watchingDeliveries = false
     private var queue: [(Outgoing, Destination)] = []
     private var receiptTimer: Timer?
 
@@ -93,6 +96,7 @@ final class AppModel: ObservableObject {
         onDone = []
         if sent > 0, message == nil { flash(sent == 1 ? "Sent" : "Sent \(sent) items") }
         watchReceipts()
+        watchDeliveries()
     }
 
     /// Picked and pasted files are copied into the temporary folder to be read;
@@ -127,7 +131,24 @@ final class AppModel: ObservableObject {
     }
 
     func refreshReceipts() async {
-        await Receipts.refresh(log, macs: macs.list)
+        downloadProgress = await Receipts.refresh(log, macs: macs.list)
         objectWillChange.send()
+        if !downloadProgress.isEmpty { watchDeliveries() }
+    }
+
+    /// Right after sending, and while a Mac is downloading, ask every second so
+    /// Recent can show its progress (the 15-second timer covers the rest).
+    func watchDeliveries() {
+        guard !watchingDeliveries else { return }
+        watchingDeliveries = true
+        Task {
+            defer { watchingDeliveries = false }
+            while true {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                await refreshReceipts()
+                let recent = Date().addingTimeInterval(-120)
+                guard !downloadProgress.isEmpty || Receipts.pending(log).contains(where: { $0.ts > recent }) else { return }
+            }
+        }
     }
 }

@@ -76,8 +76,8 @@ enum Sender {
         req.httpMethod = "POST"
         req.setValue(dest.sendToken, forHTTPHeaderField: "X-Send-Token")
         req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-        let (data, resp) = try await URLSession.shared.upload(for: req, fromFile: envelope, delegate: ProgressDelegate(progress))
-        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        let (data, resp) = try await HTTP.upload(req, fromFile: envelope, progress: progress)
+        let code = resp.statusCode
         guard code == 201 else { throw SendError.server(code, dest.name) }
 
         if case .pair = item { return } // not something to list in Recent
@@ -110,20 +110,11 @@ enum Sender {
     }
 }
 
-private final class ProgressDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-    let report: @Sendable (Double) -> Void
-    init(_ report: @escaping @Sendable (Double) -> Void) { self.report = report }
-    func urlSession(_ session: URLSession, task: URLSessionTask, didSendBodyData bytesSent: Int64,
-                    totalBytesSent: Int64, totalBytesExpectedToSend: Int64) {
-        if totalBytesExpectedToSend > 0 { report(Double(totalBytesSent) / Double(totalBytesExpectedToSend)) }
-    }
-}
-
 // MARK: - Delivery receipts (same relay API the Mac uses)
 
 enum Receipts {
     private struct Response: Decodable {
-        struct Receipt: Decodable { let state: String; let at: Double? }
+        struct Receipt: Decodable { let state: String; let at: Double?; let progress: Double? }
         let receipts: [String: Receipt]
         let ttlHours: Double?
     }
@@ -133,7 +124,11 @@ enum Receipts {
     }
 
     /// Asks each relay about items still waiting and records the answers.
-    static func refresh(_ log: SentLog, macs: [Destination]) async {
+    /// Returns how far along the receiving device is with anything it's
+    /// downloading right now (sent item id → 0…1).
+    @discardableResult
+    static func refresh(_ log: SentLog, macs: [Destination]) async -> [String: Double] {
+        var downloading: [String: Double] = [:]
         for (inbox, items) in Dictionary(grouping: pending(log), by: \.inbox) {
             guard let dest = macs.first(where: { $0.inbox == inbox }) else { continue }
             let ids = items.compactMap(\.relayId).prefix(200).joined(separator: ",")
@@ -148,9 +143,11 @@ enum Receipts {
                 continue
             }
             let ttl = (r.ttlHours ?? 72) * 3600
-            await MainActor.run {
+            let found = await MainActor.run { () -> [String: Double] in
+                var found: [String: Double] = [:]
                 for i in items {
                     guard let id = i.relayId, let receipt = r.receipts[id] else { continue }
+                    if receipt.state == "downloading" { found[i.id] = receipt.progress ?? 0 }
                     if receipt.state == "delivered" {
                         log.update(i.id) { $0.delivered = receipt.at.map { Date(timeIntervalSince1970: $0) } ?? Date() }
                     } else if receipt.state == "gone" {
@@ -158,8 +155,11 @@ enum Receipts {
                         log.update(i.id) { if expired { $0.undelivered = true } else { $0.relayId = nil } }
                     }
                 }
+                return found
             }
+            downloading.merge(found) { $1 }
         }
+        return downloading
     }
 }
 
