@@ -31,7 +31,7 @@ Pick Pigeon in any app's Share sheet and it's on its way: photos keep their orig
 Turn on receiving and your Macs can send back: drop a file on your iPhone's tile in the Mac menu bar and it lands in the Files app, photos and videos go straight to Photos, and text is copied to your iPhone's clipboard.
 
 PRIVATE BY DESIGN
-• Everything is encrypted on the sending device to the receiving device's key (P-256, AES-256-GCM, a fresh key for every item). Only that device can read it.
+• Everything is encrypted on the sending device to the receiving device's key (post-quantum ML-KEM-1024 with P-256, and AES-256-GCM, a fresh key for every item). Only that device can read it.
 • It travels through a small relay that you host yourself, on a home server, NAS or VPS. There is no Pigeon cloud, no account, and no tracking.
 • Pair by scanning a QR code on your Mac and checking its fingerprint.
 
@@ -59,7 +59,7 @@ First release.
 
 ## Export compliance
 
-Pigeon only uses the encryption built into Apple's operating system (CryptoKit: ECDH P-256, HKDF-SHA256, AES-256-GCM), with no proprietary or bundled algorithms. In App Store Connect's App Encryption Documentation question that is **"None of the algorithms mentioned above"**, which needs no documents. The app's Info.plist says so with `ITSAppUsesNonExemptEncryption = false`, so new builds skip the question. (Setting it to `true` instead requires an export compliance code and gets uploads rejected.)
+Pigeon only uses the encryption built into Apple's operating system (CryptoKit: ML-KEM-1024, ECDH P-256, HKDF-SHA384/SHA256, AES-256-GCM), with no proprietary or bundled algorithms. In App Store Connect's App Encryption Documentation question that is **"None of the algorithms mentioned above"**, which needs no documents. The app's Info.plist says so with `ITSAppUsesNonExemptEncryption = false`, so new builds skip the question. (Setting it to `true` instead requires an export compliance code and gets uploads rejected.)
 
 ## Age rating
 

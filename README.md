@@ -60,7 +60,7 @@ The Share extension shares paired Macs with the app through an app group and a k
 
 | Threat | Protection |
 | --- | --- |
-| Server compromised | Items are encrypted on the sending device with ECDH P-256, HKDF-SHA256 and AES-256-GCM, using a fresh key for every item. The server never has a decryption key. |
+| Server compromised | Items are encrypted on the sending device with a fresh key for every item: hybrid post-quantum ML-KEM-1024 plus ECDH P-256, HKDF-SHA384 and AES-256-GCM (NSA CNSA 2.0 algorithms), so it stays safe as long as either key exchange holds. The server never has a decryption key. |
 | Someone steals the Mac's key | The private key is created inside the Mac's **Secure Enclave** and can't be exported, even by the app. |
 | Tampered or forged items | AES-GCM authentication. Anything modified fails to decrypt and is dropped. |
 | Strangers sending you junk | Sending needs a 256-bit token that only exists in the pairing link. Receiving needs a different token that never leaves the Mac. Only the server's hashes of the tokens are stored. |

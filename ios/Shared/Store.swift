@@ -58,9 +58,12 @@ struct Destination: Codable, Hashable, Identifiable {
     var inbox: String
     var sendToken: String
     var pub: Data
+    /// SHA-384 of the receiver's ML-KEM-1024 key (v2 links); nil for classical pairings.
+    var kemHash: Data? = nil
 
     var id: String { inbox }
-    var fingerprint: String { ReceiverKey.fingerprint(of: pub) }
+    var fingerprint: String { ReceiverKey.fingerprint(of: pub, kemHash: kemHash) }
+    var isPostQuantum: Bool { kemHash != nil }
 
     func api(_ path: String) -> URL {
         var base = server.absoluteString
@@ -69,7 +72,7 @@ struct Destination: Codable, Hashable, Identifiable {
     }
 
     /// Parses the link a Mac's Pair a Device window shows (also its QR code):
-    /// https://host/#p=v1.<inbox>.<token>.<pubkey>
+    /// https://host/#p=v1.<inbox>.<token>.<pubkey>  or  …#p=v2.<…>.<pubkey>.<sha384 of ML-KEM key>
     static func parse(_ link: String, name: String) -> Destination? {
         let link = link.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let hashIdx = link.firstIndex(of: "#"),
@@ -78,9 +81,14 @@ struct Destination: Codable, Hashable, Identifiable {
         let frag = link[link.index(after: hashIdx)...]
         guard frag.hasPrefix("p=") else { return nil }
         let parts = frag.dropFirst(2).split(separator: ".").map(String.init)
-        guard parts.count == 4, parts[0] == "v1", let pub = Data(base64URL: parts[3]),
-              pub.count == 65, pub.first == 0x04 else { return nil }
-        return Destination(name: name, server: server, inbox: parts[1], sendToken: parts[2], pub: pub)
+        guard (parts.count == 4 && parts[0] == "v1") || (parts.count == 5 && parts[0] == "v2"),
+              let pub = Data(base64URL: parts[3]), pub.count == 65, pub.first == 0x04 else { return nil }
+        var kemHash: Data?
+        if parts.count == 5 {
+            guard let h = Data(base64URL: parts[4]), h.count == 48 else { return nil }
+            kemHash = h
+        }
+        return Destination(name: name, server: server, inbox: parts[1], sendToken: parts[2], pub: pub, kemHash: kemHash)
     }
 }
 

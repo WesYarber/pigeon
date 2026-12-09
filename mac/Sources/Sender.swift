@@ -12,8 +12,11 @@ struct Destination: Codable, Equatable {
     var pub: Data
     /// "iphone" / "ipad" for phones and tablets that paired by request; nil for Macs.
     var kind: String? = nil
+    /// SHA-384 of the receiver's ML-KEM-1024 key (v2 links); nil for classical pairings.
+    var kemHash: Data? = nil
 
-    var fingerprint: String { ReceiverKey.fingerprint(of: pub) }
+    var fingerprint: String { ReceiverKey.fingerprint(of: pub, kemHash: kemHash) }
+    var isPostQuantum: Bool { kemHash != nil }
 
     /// SF Symbol for menus, the drop shelf and Settings.
     var symbol: String {
@@ -24,7 +27,8 @@ struct Destination: Codable, Equatable {
         }
     }
 
-    /// Parses the pairing link another Mac shows: https://host/#p=v1.<inbox>.<token>.<pubkey>
+    /// Parses the pairing link another Mac shows:
+    /// https://host/#p=v1.<inbox>.<token>.<pubkey>  or  …#p=v2.<inbox>.<token>.<pubkey>.<sha384 of ML-KEM key>
     static func parse(_ link: String, name: String) -> Destination? {
         let link = link.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let hashIdx = link.firstIndex(of: "#"),
@@ -33,9 +37,14 @@ struct Destination: Codable, Equatable {
         let frag = link[link.index(after: hashIdx)...]
         guard frag.hasPrefix("p=") else { return nil }
         let parts = frag.dropFirst(2).split(separator: ".").map(String.init)
-        guard parts.count == 4, parts[0] == "v1", let pub = Data(base64URL: parts[3]),
-              pub.count == 65, pub.first == 0x04 else { return nil }
-        return Destination(name: name, server: server, inbox: parts[1], sendToken: parts[2], pub: pub)
+        guard (parts.count == 4 && parts[0] == "v1") || (parts.count == 5 && parts[0] == "v2"),
+              let pub = Data(base64URL: parts[3]), pub.count == 65, pub.first == 0x04 else { return nil }
+        var kemHash: Data?
+        if parts.count == 5 {
+            guard let h = Data(base64URL: parts[4]), h.count == 48 else { return nil }
+            kemHash = h
+        }
+        return Destination(name: name, server: server, inbox: parts[1], sendToken: parts[2], pub: pub, kemHash: kemHash)
     }
 
     static func load() -> [Destination] {
@@ -222,7 +231,12 @@ extension AppDelegate {
         guard body.count <= 100 * 1024 * 1024 else {
             throw NSError(domain: "Pigeon", code: 413, userInfo: [NSLocalizedDescriptionKey: "\(label) is over 100 MB"])
         }
-        let sealed = try await Task.detached { [header] in try Envelope.seal(header: header, body: body, to: dest.pub) }.value
+        // Post-quantum pairings: fetch the receiver's ML-KEM key (checked against the link).
+        var recipient = Recipient(p256: dest.pub)
+        if let h = dest.kemHash, PQKey.isSupported {
+            recipient.kem = try await KeyDirectory.fetch(server: dest.server, inbox: dest.inbox, sendToken: dest.sendToken, expectedHash: h)
+        }
+        let sealed = try await Task.detached { [header, recipient] in try Envelope.seal(header: header, body: body, to: recipient) }.value
 
         var base = dest.server.absoluteString
         if !base.hasSuffix("/") { base += "/" }
@@ -392,7 +406,7 @@ extension AppDelegate {
               dest.inbox != config?.inbox else { return }
         dest.kind = p.device
         let existing = destinations.first { $0.inbox == dest.inbox }
-        if let existing, existing.pub == dest.pub, existing.sendToken == dest.sendToken { return } // nothing new
+        if let existing, existing.pub == dest.pub, existing.sendToken == dest.sendToken, existing.kemHash == dest.kemHash { return } // nothing new
         // A changed key for a known Mac also needs approval: never swap keys silently.
         pairRequests.removeAll { $0.dest.inbox == dest.inbox }
         pairRequests.append(PairRequest(dest: existing.map { var d = dest; d.name = $0.name; return d } ?? dest,

@@ -12,13 +12,20 @@ then sees "Delivered".
 On first run it registers a new inbox (the only time the admin secret is
 used), saves its key and tokens to the state file (mode 600) and prints the
 pairing link. Later runs reuse the state file; `--link` prints the link again.
+
+Post-quantum: if `openssl` 3.5 or later is on the PATH, it also makes an
+ML-KEM-1024 key, publishes it to the relay, and opens the hybrid "WD2"
+envelopes (see mac/Sources/Crypto.swift); `--link` then prints a v2 link.
+Classical "WD1" envelopes and v1 links keep working either way.
 """
 import base64
 import hashlib
 import json
 import os
 import secrets
+import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -31,6 +38,9 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 MAGIC = b"WD1"
 INFO = b"pigeon v1"
+MAGIC2 = b"WD2"
+INFO2 = b"pigeon v2"
+KEM_CT = 1568
 RELAY = os.environ.get("RELAY_URL", "").rstrip("/")
 STATE = Path(os.environ.get("PIGEON_DEMO_STATE", "./demo-state.json"))
 
@@ -83,21 +93,81 @@ def load_or_register():
     return s, key
 
 
+def openssl(*args, data=None) -> bytes:
+    return subprocess.run(["openssl", *args], input=data, capture_output=True, check=True).stdout
+
+
+def kem_public(s) -> bytes | None:
+    """The raw 1568-byte ML-KEM-1024 public key (the end of its SPKI DER)."""
+    if not s.get("kemKey"):
+        return None
+    return openssl("pkey", "-pubout", "-outform", "DER", data=s["kemKey"].encode())[-1568:]
+
+
+def ensure_kem(s):
+    """Makes and publishes an ML-KEM-1024 key, if this openssl can (3.5+)."""
+    if not s.get("kemKey"):
+        try:
+            s["kemKey"] = openssl("genpkey", "-algorithm", "ML-KEM-1024").decode()
+        except (OSError, subprocess.CalledProcessError):
+            log("openssl can't make ML-KEM keys (needs 3.5+); staying classical")
+            return
+        s["kemPublished"] = False
+        STATE.write_text(json.dumps(s))
+    if not s.get("kemPublished"):
+        request("PUT", f"/api/inboxes/{s['inbox']}/key",
+                {"X-Recv-Token": s["recvToken"], "Content-Type": "application/octet-stream"}, kem_public(s))
+        s["kemPublished"] = True
+        STATE.write_text(json.dumps(s))
+        log("published the post-quantum key")
+
+
 def pairing_link(s, key) -> str:
-    return f"{s['relay'].rstrip('/')}/#p=v1.{s['inbox']}.{s['sendToken']}.{b64url(public_bytes(key))}"
+    base = f"{s['relay'].rstrip('/')}/#p="
+    pub = b64url(public_bytes(key))
+    if s.get("kemPublished"):
+        kem_hash = hashlib.sha384(kem_public(s)).digest()
+        return f"{base}v2.{s['inbox']}.{s['sendToken']}.{pub}.{b64url(kem_hash)}"
+    return f"{base}v1.{s['inbox']}.{s['sendToken']}.{pub}"
 
 
-def open_envelope(env: bytes, key) -> dict:
-    if len(env) < 3 + 65 + 12 + 16 or env[:3] != MAGIC:
+def decapsulate(s, ct: bytes) -> bytes:
+    with tempfile.TemporaryDirectory() as d:
+        k, c, out = Path(d, "k.pem"), Path(d, "ct"), Path(d, "ss")
+        fd = os.open(k, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(s["kemKey"])
+        c.write_bytes(ct)
+        openssl("pkeyutl", "-decap", "-inkey", str(k), "-in", str(c), "-secret", str(out))
+        return out.read_bytes()
+
+
+def open_hybrid(env: bytes, key, s) -> bytes:
+    if not s.get("kemKey") or len(env) < 3 + 65 + KEM_CT + 12 + 16:
         raise ValueError("not an envelope")
-    eph = env[3:68]
-    iv, ct = env[68:80], env[80:]
-    shared = key.exchange(ec.ECDH(), ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), eph))
-    sym = HKDF(algorithm=hashes.SHA256(), length=32, salt=eph + public_bytes(key), info=INFO).derive(shared)
-    pt = AESGCM(sym).decrypt(iv, ct, MAGIC + eph)
+    eph, kem_ct = env[3:68], env[68:68 + KEM_CT]
+    iv, ct = env[68 + KEM_CT:80 + KEM_CT], env[80 + KEM_CT:]
+    ecdh = key.exchange(ec.ECDH(), ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), eph))
+    salt = hashlib.sha384(MAGIC2 + eph + kem_ct + public_bytes(key) + hashlib.sha384(kem_public(s)).digest()).digest()
+    sym = HKDF(algorithm=hashes.SHA384(), length=32, salt=salt, info=INFO2).derive(decapsulate(s, kem_ct) + ecdh)
+    return AESGCM(sym).decrypt(iv, ct, MAGIC2 + eph + kem_ct)
+
+
+def open_envelope(env: bytes, key, s) -> dict:
+    if env[:3] == MAGIC2:
+        pt = open_hybrid(env, key, s)
+    else:
+        if len(env) < 3 + 65 + 12 + 16 or env[:3] != MAGIC:
+            raise ValueError("not an envelope")
+        eph = env[3:68]
+        iv, ct = env[68:80], env[80:]
+        shared = key.exchange(ec.ECDH(), ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), eph))
+        sym = HKDF(algorithm=hashes.SHA256(), length=32, salt=eph + public_bytes(key), info=INFO).derive(shared)
+        pt = AESGCM(sym).decrypt(iv, ct, MAGIC + eph)
     hlen = int.from_bytes(pt[:4], "big")
     header = json.loads(pt[4:4 + hlen])
     header["_size"] = len(pt) - 4 - hlen
+    header["_format"] = env[:3].decode()
     return header
 
 
@@ -105,6 +175,10 @@ def main():
     global RELAY
     s, key = load_or_register()
     RELAY = s["relay"].rstrip("/")
+    try:
+        ensure_kem(s)
+    except Exception as e:
+        log(f"couldn't publish the post-quantum key ({type(e).__name__}); will retry on restart")
     if "--link" in sys.argv:
         return print(pairing_link(s, key))
     auth = {"X-Recv-Token": s["recvToken"]}
@@ -116,8 +190,8 @@ def main():
             for item in items:
                 iid = item["id"] if isinstance(item, dict) else item
                 try:
-                    h = open_envelope(request("GET", f"{base}/{iid}", auth, timeout=120), key)
-                    log(f"received {h.get('kind', '?')} ({h['_size']} bytes), discarded")
+                    h = open_envelope(request("GET", f"{base}/{iid}", auth, timeout=120), key, s)
+                    log(f"received {h.get('kind', '?')} ({h['_size']} bytes, {h['_format']}), discarded")
                 except Exception as e:  # still delete it, so the inbox never fills up
                     log(f"received an item that didn't open ({type(e).__name__}), discarded")
                 request("DELETE", f"{base}/{iid}", auth)

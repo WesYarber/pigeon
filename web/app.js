@@ -1,7 +1,13 @@
 // Pigeon sender. Everything is encrypted here, in the browser, to the Mac's
 // public key before it is uploaded. The relay only ever sees ciphertext.
 //
-// Envelope (binary):  "WD1" | ephemeralPub(65, P-256 uncompressed) | iv(12) | AES-256-GCM(ciphertext||tag)
+// WD2 (hybrid post-quantum, used when the Mac has an ML-KEM-1024 key and this
+// browser's WebCrypto supports ML-KEM):
+//   "WD2" | ephemeralPub(65) | mlkemCiphertext(1568) | iv(12) | AES-256-GCM(ciphertext||tag)
+//   key  = HKDF-SHA384(mlkemSecret||ecdhSecret,
+//            salt = SHA-384("WD2"|ephemeralPub|mlkemCiphertext|macPub|SHA-384(macKemPub)), info = "pigeon v2")
+//   aad  = "WD2" | ephemeralPub | mlkemCiphertext
+// WD1 (classical fallback):  "WD1" | ephemeralPub(65, P-256 uncompressed) | iv(12) | AES-256-GCM(ciphertext||tag)
 //   key  = HKDF-SHA256(ECDH(ephemeralPriv, macPub), salt = ephemeralPub||macPub, info = "pigeon v1")
 //   aad  = "WD1" | ephemeralPub
 // Plaintext: u32be(headerLen) | header JSON | body bytes
@@ -9,6 +15,8 @@
 
 const MAGIC = new Uint8Array([0x57, 0x44, 0x31]); // "WD1"
 const INFO = new TextEncoder().encode("pigeon v1");
+const MAGIC2 = new Uint8Array([0x57, 0x44, 0x32]); // "WD2"
+const INFO2 = new TextEncoder().encode("pigeon v2");
 const STORE = "pigeon.pairing.v1";
 const NAME_STORE = "pigeon.devname";
 let maxBytes = 100 * 1024 * 1024;
@@ -35,13 +43,16 @@ function safeDel(k) { try { localStorage.removeItem(k); } catch {} }
 
 // ---- pairing --------------------------------------------------------------
 // The Mac shows a link like  https://host/#p=v1.<inbox>.<sendToken>.<pubkey>
+// or, with a post-quantum key,   …#p=v2.<inbox>.<sendToken>.<pubkey>.<SHA-384 of its ML-KEM key>
 // The fragment never leaves this device (browsers don't send it to servers).
 function parsePairing(str) {
-  const m = /^v1\.([A-Za-z0-9_-]{16,64})\.([A-Za-z0-9_-]{16,128})\.([A-Za-z0-9_-]{80,100})$/.exec(str || "");
-  if (!m) return null;
-  const pub = b64urlDecode(m[3]);
+  const m = /^v([12])\.([A-Za-z0-9_-]{16,64})\.([A-Za-z0-9_-]{16,128})\.([A-Za-z0-9_-]{80,100})(?:\.([A-Za-z0-9_-]{64}))?$/.exec(str || "");
+  if (!m || (m[1] === "2") !== !!m[5]) return null;
+  const pub = b64urlDecode(m[4]);
   if (pub.length !== 65 || pub[0] !== 0x04) return null;
-  return { raw: str, inbox: m[1], sendToken: m[2], pub };
+  const kemHash = m[5] ? b64urlDecode(m[5]) : null;
+  if (kemHash && kemHash.length !== 48) return null;
+  return { raw: str, inbox: m[2], sendToken: m[3], pub, kemHash };
 }
 
 function loadPairing() {
@@ -54,12 +65,54 @@ function loadPairing() {
   return parsePairing(safeGet(STORE));
 }
 
-async function fingerprint(pub) {
-  const h = new Uint8Array(await crypto.subtle.digest("SHA-256", pub));
+// Matches the Mac's: SHA-256 of the P-256 key, or SHA-384 of it plus the ML-KEM key's hash.
+async function fingerprint(pub, kemHash) {
+  const h = new Uint8Array(kemHash ? await crypto.subtle.digest("SHA-384", concat(pub, kemHash))
+                                   : await crypto.subtle.digest("SHA-256", pub));
   return Array.from(h.slice(0, 8), (b) => b.toString(16).padStart(2, "0")).join("").toUpperCase().match(/..../g).join("-");
 }
 
 // ---- crypto ---------------------------------------------------------------
+let pqSupported = null;
+async function browserHasMLKEM() {
+  if (pqSupported === null) {
+    pqSupported = typeof crypto.subtle.encapsulateBits === "function" &&
+      await crypto.subtle.generateKey({ name: "ML-KEM-1024" }, false, ["encapsulateBits", "decapsulateBits"]).then(() => true, () => false);
+  }
+  return pqSupported;
+}
+
+// The Mac's ML-KEM key lives on the relay; it must match the hash in the pairing link.
+let kemKey = null;
+async function macKemKey(p) {
+  if (kemKey && kemKey.inbox === p.inbox) return kemKey.raw;
+  const r = await fetch(`api/inboxes/${p.inbox}/key`, { headers: { "X-Send-Token": p.sendToken }, cache: "no-store" });
+  if (!r.ok) throw new Error("Couldn't get the Mac's post-quantum key");
+  const raw = new Uint8Array(await r.arrayBuffer());
+  const h = new Uint8Array(await crypto.subtle.digest("SHA-384", raw));
+  if (h.length !== p.kemHash.length || h.some((b, i) => b !== p.kemHash[i])) throw new Error("The Mac's key doesn't match the pairing. Re-pair.");
+  kemKey = { inbox: p.inbox, raw };
+  return raw;
+}
+
+async function sealHybrid(macPub, kemPub, kemHash, plaintext) {
+  const recipient = await crypto.subtle.importKey("raw", macPub, { name: "ECDH", namedCurve: "P-256" }, false, []);
+  const eph = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]);
+  const ephPub = new Uint8Array(await crypto.subtle.exportKey("raw", eph.publicKey));
+  const ecdh = new Uint8Array(await crypto.subtle.deriveBits({ name: "ECDH", public: recipient }, eph.privateKey, 256));
+  const kp = await crypto.subtle.importKey("raw-public", kemPub, { name: "ML-KEM-1024" }, false, ["encapsulateBits"]);
+  const { sharedKey, ciphertext } = await crypto.subtle.encapsulateBits({ name: "ML-KEM-1024" }, kp);
+  const kemCT = new Uint8Array(ciphertext);
+  const salt = new Uint8Array(await crypto.subtle.digest("SHA-384", concat(MAGIC2, ephPub, kemCT, macPub, kemHash)));
+  const hk = await crypto.subtle.importKey("raw", concat(new Uint8Array(sharedKey), ecdh), "HKDF", false, ["deriveKey"]);
+  const key = await crypto.subtle.deriveKey(
+    { name: "HKDF", hash: "SHA-384", salt, info: INFO2 },
+    hk, { name: "AES-GCM", length: 256 }, false, ["encrypt"]);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: concat(MAGIC2, ephPub, kemCT) }, key, plaintext));
+  return concat(MAGIC2, ephPub, kemCT, iv, ct);
+}
+
 async function seal(macPub, plaintext) {
   const recipient = await crypto.subtle.importKey("raw", macPub, { name: "ECDH", namedCurve: "P-256" }, false, []);
   const eph = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]);
@@ -132,7 +185,9 @@ async function send(header, body, label) {
   try {
     if (body.length > maxBytes) throw new Error("Too large");
     header = { v: 1, ts: Date.now(), from: deviceName(), ...header };
-    const sealed = await seal(pairing.pub, frame(header, body));
+    const sealed = pairing.kemHash && await browserHasMLKEM()
+      ? await sealHybrid(pairing.pub, await macKemKey(pairing), pairing.kemHash, frame(header, body))
+      : await seal(pairing.pub, frame(header, body));
     set("Uploading…");
     await upload(new Blob([sealed]), (f) => set(`Uploading ${Math.round(f * 100)}%`));
     set("Sent ✓", "ok");
@@ -164,9 +219,10 @@ async function init() {
   pairing = loadPairing();
   if (!pairing) { $("unpaired").classList.remove("hidden"); return; }
   $("paired").classList.remove("hidden");
-  const fp = await fingerprint(pairing.pub);
+  const fp = await fingerprint(pairing.pub, pairing.kemHash);
   $("fp").textContent = "🔒 " + fp.slice(0, 9);
   $("fpfull").textContent = fp;
+  if (pairing.kemHash) $("fpfull").textContent += (await browserHasMLKEM()) ? " (post-quantum)" : " (this browser can't do post-quantum, so it uses P-256 alone)";
   $("devname").value = deviceName();
   $("devname").addEventListener("change", (e) => {
     const v = e.target.value.trim();

@@ -3,6 +3,7 @@ import os
 
 /// `log stream --predicate 'subsystem == "net.wesyarber.pigeon"'` shows these.
 let dragLog = Logger(subsystem: "net.wesyarber.pigeon", category: "drag")
+let pqLog = Logger(subsystem: "net.wesyarber.pigeon", category: "crypto")
 import SwiftUI
 import UniformTypeIdentifiers
 

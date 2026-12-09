@@ -673,14 +673,15 @@ struct SecuritySettings: View {
         Form {
             Section("This Mac's key") {
                 if let key = ReceiverKey.current, app.config != nil {
-                    LabeledContent("Fingerprint", value: key.fingerprint).font(.body.monospaced())
+                    LabeledContent("Fingerprint", value: key.fingerprint(pq: app.config?.activePQ)).font(.body.monospaced())
                     LabeledContent("Stored in", value: key.isHardwareBacked ? "Secure Enclave (can't be exported)" : "Keychain")
+                    LabeledContent("Post-quantum", value: app.config?.activePQ.map { "ML-KEM-1024" + ($0.isHardwareBacked ? ", Secure Enclave" : "") } ?? (PQKey.isSupported ? "Setting up…" : "Needs macOS 26"))
                 } else {
                     Footnote("This Mac doesn't receive yet, so it has no key.")
                 }
             }
             Section("How it works") {
-                Footnote("Everything is encrypted on the sending device to the receiving Mac's key (P-256 ECDH, HKDF-SHA256, AES-256-GCM), with a fresh key for each item. The relay only ever stores ciphertext and deletes it once it's delivered. History on this Mac is encrypted too.")
+                Footnote("Everything is encrypted on the sending device to the receiving Mac's keys, with a fresh key for each item: hybrid post-quantum ML-KEM-1024 plus P-256 ECDH, HKDF-SHA384 and AES-256-GCM, so it stays safe as long as either holds. Devices paired before post-quantum keys (or on systems older than macOS / iOS 26) use P-256 alone until they pair again. The relay only ever stores ciphertext and deletes it once it's delivered. History on this Mac is encrypted too.")
             }
             Section {
                 Button("Reset Keys & Unpair All Devices…", role: .destructive) { later { app.resetKeys() } }

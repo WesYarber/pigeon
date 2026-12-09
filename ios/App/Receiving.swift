@@ -20,6 +20,8 @@ struct InboxConfig: Codable {
     var inbox: String
     var sendToken: String
     var recvToken: String
+    /// SHA-384 of the post-quantum key once the relay holds it (then the link is v2).
+    var pqHash: Data? = nil
 
     func api(_ path: String) -> URL {
         var base = server.absoluteString
@@ -28,9 +30,10 @@ struct InboxConfig: Codable {
     }
 
     /// The link a Mac adds to send here (same format the Mac shows).
-    func pairingLink(pub: Data) -> String {
+    func pairingLink(pub: Data, pq: PQKey?) -> String {
         var base = server.absoluteString
         if !base.hasSuffix("/") { base += "/" }
+        if let pq, pq.hash == pqHash { return "\(base)#p=v2.\(inbox).\(sendToken).\(pub.base64URL).\(pq.hash.base64URL)" }
         return "\(base)#p=v1.\(inbox).\(sendToken).\(pub.base64URL)"
     }
 }
@@ -56,6 +59,8 @@ final class Receiver: ObservableObject {
     @Published private(set) var config: InboxConfig?
     @Published private(set) var status: Status = .off
     private(set) var key: ReceiverKey?
+    /// The post-quantum (ML-KEM-1024) half of the key, on iOS 26 and later.
+    private(set) var pqKey: PQKey?
     /// Shown briefly in the app when something arrives ("Received Report.pdf").
     var onReceive: ((String) -> Void)?
     private var loop: Task<Void, Never>?
@@ -63,12 +68,34 @@ final class Receiver: ObservableObject {
     private init() {
         config = Keychain.get("inbox").flatMap { try? JSONDecoder().decode(InboxConfig.self, from: $0) }
         key = Keychain.get("receiverKey").flatMap { ReceiverKey(serialized: $0) }
+        pqKey = Keychain.get("pqKey").flatMap { PQKey(serialized: $0) }
         if config == nil || key == nil { config = nil }
     }
 
     var isOn: Bool { config != nil }
-    var pairingLink: String? { config.flatMap { c in key.map { c.pairingLink(pub: $0.publicKey) } } }
-    var fingerprint: String? { key?.fingerprint }
+    /// The post-quantum key, once the relay holds it.
+    var activePQ: PQKey? { pqKey.flatMap { $0.hash == config?.pqHash ? $0 : nil } }
+    var pairingLink: String? { config.flatMap { c in key.map { c.pairingLink(pub: $0.publicKey, pq: activePQ) } } }
+    var fingerprint: String? { key?.fingerprint(pq: activePQ) }
+
+    /// Gives this iPhone a post-quantum key and puts it on the relay. Until the
+    /// relay has it, the pairing link stays v1, so Macs never look for a missing key.
+    func ensurePostQuantum() async {
+        guard PQKey.isSupported, var cfg = config else { return }
+        if pqKey == nil, let k = PQKey.generate() {
+            Keychain.set("pqKey", k.serialized)
+            pqKey = k
+        }
+        guard let k = pqKey, cfg.pqHash != k.hash else { return }
+        do {
+            try await KeyDirectory.publish(k, server: cfg.server, inbox: cfg.inbox, recvToken: cfg.recvToken)
+            cfg.pqHash = k.hash
+            Keychain.set("inbox", try JSONEncoder().encode(cfg))
+            config = cfg
+        } catch {
+            // Try again next time the app opens.
+        }
+    }
 
     // MARK: Setup
 
@@ -106,8 +133,11 @@ final class Receiver: ObservableObject {
 
         Keychain.set("receiverKey", key.serialized)
         Keychain.set("inbox", try JSONEncoder().encode(cfg))
+        Keychain.delete("pqKey")
         self.key = key
+        pqKey = nil
         config = cfg
+        await ensurePostQuantum()
         _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
         await askToPair(macs)
         start()
@@ -124,8 +154,10 @@ final class Receiver: ObservableObject {
         stop()
         Keychain.delete("inbox")
         Keychain.delete("receiverKey")
+        Keychain.delete("pqKey")
         config = nil
         key = nil
+        pqKey = nil
         status = .off
     }
 
@@ -136,6 +168,7 @@ final class Receiver: ObservableObject {
         guard isOn, loop == nil else { return }
         applyPendingClipboard()
         status = .connecting
+        if config?.pqHash == nil || activePQ == nil { Task { await ensurePostQuantum() } }
         loop = Task { [weak self] in
             var backoff: UInt64 = 2
             while !Task.isCancelled {
@@ -180,7 +213,7 @@ final class Receiver: ObservableObject {
         for item in try JSONDecoder().decode(List.self, from: data).items {
             let (blob, r2) = try await URLSession.shared.data(for: request("inboxes/\(cfg.inbox)/items/\(item.id)", timeout: 300))
             guard (r2 as? HTTPURLResponse)?.statusCode == 200 else { continue }
-            if let payload = try? Envelope.open(blob, with: key), let (summary, entry) = await handle(payload) {
+            if let payload = try? Envelope.open(blob, with: key, pq: pqKey), let (summary, entry) = await handle(payload) {
                 saved += 1
                 SentLog().add(entry) // shows in Recent (the app reloads it when told below)
                 announce(summary, from: payload.from)

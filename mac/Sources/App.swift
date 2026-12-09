@@ -88,12 +88,22 @@ struct Config: Codable {
     var inbox: String
     var sendToken: String
     var recvToken: String
+    /// SHA-384 of the post-quantum key once the relay holds it; from then on the
+    /// pairing link is v2 and senders encrypt with ML-KEM-1024 as well.
+    var pqHash: Data? = nil
+
+    /// The post-quantum key, if it's published and current.
+    var activePQ: PQKey? { PQKey.current.flatMap { $0.hash == pqHash ? $0 : nil } }
 
     var pairingLink: String {
         var base = server.absoluteString
         if !base.hasSuffix("/") { base += "/" }
-        return "\(base)#p=v1.\(inbox).\(sendToken).\(ReceiverKey.current!.publicKey.base64URL)"
+        let pub = ReceiverKey.current!.publicKey.base64URL
+        if let pq = activePQ { return "\(base)#p=v2.\(inbox).\(sendToken).\(pub).\(pq.hash.base64URL)" }
+        return "\(base)#p=v1.\(inbox).\(sendToken).\(pub)"
     }
+
+    var fingerprint: String? { ReceiverKey.current?.fingerprint(pq: activePQ) }
 
     func api(_ path: String) -> URL {
         var base = server.absoluteString
@@ -111,6 +121,19 @@ extension ReceiverKey {
     static func rotate() -> ReceiverKey {
         let k = ReceiverKey.generate()
         Keychain.set("receiverKey", k.serialized)
+        current = k
+        PQKey.rotate()
+        return k
+    }
+}
+
+extension PQKey {
+    static var current: PQKey? = Keychain.get("pqKey").flatMap { PQKey(serialized: $0) }
+
+    /// A new post-quantum key (none on systems older than macOS 26).
+    @discardableResult static func rotate() -> PQKey? {
+        let k = PQKey.generate()
+        if let k { Keychain.set("pqKey", k.serialized) } else { Keychain.delete("pqKey") }
         current = k
         return k
     }
@@ -392,6 +415,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
 
         if config != nil && ReceiverKey.current != nil {
             startPolling()
+            Task { await ensurePostQuantum() }
         } else if destinations.isEmpty {
             DispatchQueue.main.async { self.firstRun() }
         }
@@ -677,7 +701,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         cfg.save()
         config = cfg
         startPolling()
+        await ensurePostQuantum()
         showPairing()
+    }
+
+    /// Makes sure this Mac has a post-quantum (ML-KEM-1024) key and the relay
+    /// holds it. Until it does, the pairing link stays v1 so senders never ask
+    /// for a key that isn't there. Senders paired before this keep the classical
+    /// format until they pair again (or accept this Mac's updated pairing).
+    func ensurePostQuantum() async {
+        guard PQKey.isSupported, var cfg = config else { return }
+        guard let key = PQKey.current ?? PQKey.rotate() else { return }
+        guard cfg.pqHash != key.hash else { return }
+        do {
+            try await KeyDirectory.publish(key, server: cfg.server, inbox: cfg.inbox, recvToken: cfg.recvToken)
+            cfg.pqHash = key.hash
+            cfg.save()
+            config = cfg
+            pqLog.notice("post-quantum key published")
+        } catch {
+            pqLog.error("couldn't publish the post-quantum key: \(error.localizedDescription, privacy: .public)")
+        }
     }
 
     func resetKeys() {
@@ -723,7 +767,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         note.font = .systemFont(ofSize: 12)
         note.textColor = .secondaryLabelColor
         note.preferredMaxLayoutWidth = 300
-        let fp = NSTextField(wrappingLabelWithString: "Key fingerprint\n\(key.fingerprint)" + (key.isHardwareBacked ? "  ·  Secure Enclave" : ""))
+        let fp = NSTextField(wrappingLabelWithString: "Key fingerprint\n\(key.fingerprint(pq: cfg.activePQ))" + (key.isHardwareBacked ? "  ·  Secure Enclave" : "") + (cfg.activePQ != nil ? "  ·  Post-quantum" : ""))
         fp.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
         fp.textColor = .secondaryLabelColor
         fp.alignment = .center
@@ -811,7 +855,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
             let (blob, r2) = try await URLSession.shared.data(for: request(cfg, "inboxes/\(cfg.inbox)/items/\(item.id)", timeout: 300))
             try check(r2)
             do {
-                handle(try Envelope.open(blob, with: key))
+                handle(try Envelope.open(blob, with: key, pq: PQKey.current))
             } catch {
                 NSLog("Pigeon: dropped an item that failed to decrypt: \(error)")
             }

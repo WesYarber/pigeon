@@ -65,7 +65,12 @@ enum Sender {
         // upload from it, so the envelope is never copied in memory again.
         let envelope = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: envelope) }
-        try Envelope.seal(header: header, body: body, to: dest.pub, into: envelope)
+        // Post-quantum pairings: fetch the receiver's ML-KEM key (checked against the link).
+        var recipient = Recipient(p256: dest.pub)
+        if let h = dest.kemHash, PQKey.isSupported {
+            recipient.kem = try await KeyDirectory.fetch(server: dest.server, inbox: dest.inbox, sendToken: dest.sendToken, expectedHash: h)
+        }
+        try Envelope.seal(header: header, body: body, to: recipient, into: envelope)
 
         var req = URLRequest(url: dest.api("inboxes/\(dest.inbox)/items"), timeoutInterval: 300)
         req.httpMethod = "POST"

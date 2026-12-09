@@ -44,12 +44,15 @@ enum CLI {
     Usage: pigeon [-t <mac>] <file or folder>...
            echo "some text" | pigeon [-t <mac>]
            pigeon --list
+           pigeon --link
 
     Sends files, folders (zipped) or text to one of your Macs, end-to-end encrypted.
 
       -t, --to <mac>   which Mac to send to (part of its name is enough);
                        without it, your default Mac
       -l, --list       list the Macs you can send to
+          --link       print this Mac's pairing link (for adding it on another
+                       device); keep it to your own devices
       -h, --help       show this help
     """
 
@@ -62,6 +65,11 @@ enum CLI {
             switch a {
             case "-h", "--help": print(usage); exit(0)
             case "-l", "--list": list(); exit(0)
+            case "--link":
+                guard let cfg = Config.load(), ReceiverKey.current != nil else { fail("this Mac doesn't receive yet. Set it up in Pigeon first.") }
+                print(cfg.pairingLink)
+                FileHandle.standardError.write(Data(("Fingerprint \(cfg.fingerprint ?? "")" + (cfg.activePQ != nil ? " (post-quantum)\n" : "\n")).utf8))
+                exit(0)
             case "-t", "--to":
                 guard i + 1 < args.count else { fail("\(a) needs the name of a Mac") }
                 to = args[i + 1]; i += 1

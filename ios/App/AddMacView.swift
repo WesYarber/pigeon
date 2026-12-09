@@ -368,6 +368,9 @@ struct MacDetailView: View {
                 }
                 Section {
                     LabeledContent("Fingerprint") { Text(mac.fingerprint).font(.body.monospaced()) }
+                    LabeledContent("Encryption", value: mac.isPostQuantum
+                                   ? (PQKey.isSupported ? "Post-quantum (ML-KEM-1024 + P-256)" : "Classical until iOS 26")
+                                   : "Classical. Pair again for post-quantum.")
                     LabeledContent("Relay", value: mac.server.host ?? mac.server.absoluteString)
                 } footer: {
                     Text("The fingerprint should match the one under the QR code in this Mac's Pair a Device window.")

@@ -43,6 +43,9 @@ PUBLIC_DIR = Path(__file__).resolve().parent.parent / "web"
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 MAGIC = b"WD1"
+MAGIC2 = b"WD2"  # hybrid post-quantum envelope (ML-KEM-1024 + P-256)
+MIN_SIZE = {MAGIC: 3 + 65 + 12 + 16, MAGIC2: 3 + 65 + 1568 + 12 + 16}
+MAX_KEY_BYTES = 4096
 
 _lock = threading.Lock()
 _cond = threading.Condition(_lock)
@@ -207,6 +210,22 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     receipts[i] = {"state": "gone"}  # expired, or delivered before receipts existed
             return self.send_json(200, {"receipts": receipts, "ttlHours": TTL_SECONDS / 3600})
+        # The receiver's post-quantum public key, for senders (who check it against
+        # the hash in their pairing link, so the relay can't swap it).
+        if len(parts) == 4 and parts[1] == "inboxes" and parts[3] == "key":
+            inbox = load_inbox(parts[2])
+            key = inbox_dir(parts[2]) / "key.bin" if inbox else None
+            if not inbox or not token_ok(inbox["sendHash"], self.headers.get("X-Send-Token", "")) or not key.exists():
+                time.sleep(0.5)
+                return self.fail(HTTPStatus.NOT_FOUND, "not found")
+            data = key.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(data)))
+            self.security_headers()
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if len(parts) >= 4 and parts[1] == "inboxes" and parts[3] == "items":
             inbox = load_inbox(parts[2])
             if not inbox or not token_ok(inbox["recvHash"], self.headers.get("X-Recv-Token", "")):
@@ -269,7 +288,7 @@ class Handler(BaseHTTPRequestHandler):
             body = self.read_body(MAX_BYTES)
             if body is None:
                 return
-            if not body.startswith(MAGIC) or len(body) < 3 + 65 + 12 + 16:
+            if len(body) < MIN_SIZE.get(body[:3], 1 << 62):
                 return self.fail(HTTPStatus.BAD_REQUEST, "not an encrypted envelope")
             item_id = f"{int(time.time() * 1000):013d}-{secrets.token_hex(8)}"
             items_dir = inbox_dir(parts[2]) / "items"
@@ -279,6 +298,24 @@ class Handler(BaseHTTPRequestHandler):
             with _cond:
                 _cond.notify_all()
             return self.send_json(201, {"id": item_id})
+        self.fail(HTTPStatus.NOT_FOUND, "not found")
+
+    def do_PUT(self):
+        parts = self.route()
+        # A receiver publishes its post-quantum public key.
+        if len(parts) == 4 and parts[1] == "inboxes" and parts[3] == "key":
+            inbox = load_inbox(parts[2])
+            if not inbox or not token_ok(inbox["recvHash"], self.headers.get("X-Recv-Token", "")):
+                return self.fail(HTTPStatus.NOT_FOUND, "not found")
+            body = self.read_body(MAX_KEY_BYTES)
+            if body is None:
+                return
+            if not body:
+                return self.fail(HTTPStatus.BAD_REQUEST, "bad request")
+            tmp = inbox_dir(parts[2]) / "key.tmp"
+            tmp.write_bytes(body)
+            tmp.rename(inbox_dir(parts[2]) / "key.bin")
+            return self.send_json(200, {"ok": True})
         self.fail(HTTPStatus.NOT_FOUND, "not found")
 
     def do_DELETE(self):
