@@ -312,13 +312,13 @@ struct SentRow: View {
                     .foregroundStyle(incoming ? Color.green : Color.accentColor)
                     .frame(width: 30, height: 30)
                     .background(RoundedRectangle(cornerRadius: 7).fill((incoming ? Color.green : Color.accentColor).opacity(0.14)))
+                    .overlay { if let p = downloading { DownloadPie(progress: p, size: 30) } }
                     .overlay(alignment: .bottomTrailing) {
                         Image(systemName: incoming ? "arrow.down.left.circle.fill" : "arrow.up.right.circle.fill")
                             .font(.system(size: 12))
                             .foregroundStyle(.white, incoming ? Color.green : Color.accentColor)
                             .offset(x: 4, y: 4)
                     }
-                    .overlay { if let p = downloading { DownloadPie(progress: p, size: 30) } }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(item.title).lineLimit(1).truncationMode(.middle).foregroundStyle(.primary)
                     HStack(spacing: 4) {
@@ -330,7 +330,7 @@ struct SentRow: View {
             }
         }
         .buttonStyle(.plain)
-        .disabled(!incoming)
+        .allowsHitTesting(incoming) // sent rows do nothing when tapped, but shouldn't look greyed out
         .contextMenu { if incoming { menu } }
     }
 
