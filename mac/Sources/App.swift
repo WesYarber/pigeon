@@ -270,6 +270,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     let defaults = Profile.defaults
     // Drag watching (see DropShelf.swift)
     var dropShelf: NSPanel?
+    var transferHUD: NSPanel?
     var eventMonitors: [Any] = []
     var dragChangeCount = 0
     var fileDragActive = false
@@ -400,7 +401,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         popover.contentViewController = popoverHost
         // Whenever what the popover shows changes, resize it to fit.
         sizeObserver = objectWillChange.sink { [weak self] _ in
-            DispatchQueue.main.async { self?.refitPanels() }
+            DispatchQueue.main.async { self?.refitPanels(); self?.updateTransferHUD() }
         }
 
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }

@@ -333,7 +333,7 @@ private struct ShelfTile: View {
 }
 
 /// Native translucent background (SwiftUI materials don't blur behind a borderless panel).
-private struct VisualEffect: NSViewRepresentable {
+struct VisualEffect: NSViewRepresentable {
     func makeNSView(context: Context) -> NSVisualEffectView {
         let v = NSVisualEffectView()
         v.material = .popover
