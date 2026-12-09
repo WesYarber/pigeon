@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 
 // MARK: - Transfers with progress
 // URLSession's async upload/download calls don't report download progress, so
@@ -146,5 +147,28 @@ struct TransferItem: Identifiable, Equatable {
         guard let p = progress else { return direction == .up ? "Encrypting…" : "Starting…" }
         guard total > 0 else { return "\(verb) · \(Int(p * 100))%" }
         return "\(verb) · \(byteCount(Int64(p * Double(total)))) of \(byteCount(total))"
+    }
+}
+
+/// A dimmed icon with a filling pie: how far the other device has downloaded
+/// something, drawn over that item's icon. Shared by the Mac and iPhone apps.
+struct DownloadPie: View {
+    let progress: Double
+    var size: CGFloat = 32
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: size * 0.22).fill(Color.black.opacity(0.72))
+            Circle().stroke(Color.white, lineWidth: max(1.5, size * 0.05))
+                .frame(width: size * 0.56, height: size * 0.56)
+            // A pie: a circle stroked as thick as its radius, trimmed to the progress.
+            Circle().trim(from: 0, to: max(0, min(1, progress)))
+                .stroke(Color.white, lineWidth: size * 0.22)
+                .rotationEffect(.degrees(-90))
+                .frame(width: size * 0.22, height: size * 0.22)
+        }
+        .frame(width: size, height: size)
+        .animation(.linear(duration: 0.4), value: progress)
+        .accessibilityLabel("Downloading on the other device, \(Int(progress * 100)) percent")
     }
 }

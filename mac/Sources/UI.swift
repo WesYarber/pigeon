@@ -428,6 +428,10 @@ struct HistoryRow: View {
     var body: some View {
         HStack(spacing: 10) {
             thumbnail
+                .overlay {
+                    // The receiving device's download, as a pie on the icon (like an app downloading on iOS).
+                    if sent, let p = app.downloadProgress[entry.id] { DownloadPie(progress: p, size: 32) }
+                }
             VStack(alignment: .leading, spacing: 2) {
                 Text(title.isEmpty ? " " : title).font(.callout).lineLimit(1).truncationMode(.middle)
                 HStack(spacing: 3) {
@@ -451,13 +455,6 @@ struct HistoryRow: View {
         }
         .padding(.horizontal, 8)
         .frame(height: Self.height)
-        .overlay(alignment: .bottom) {
-            // The receiving device's download, as a thin bar along the row.
-            if sent, let p = app.downloadProgress[entry.id] {
-                ProgressView(value: p).progressViewStyle(.linear).controlSize(.mini)
-                    .padding(.horizontal, 48).padding(.bottom, 1)
-            }
-        }
         .background(RoundedRectangle(cornerRadius: 8).fill(hover ? Color.primary.opacity(0.07) : .clear))
         .contentShape(Rectangle())
         .onHover { hover = $0 }

@@ -318,6 +318,7 @@ struct SentRow: View {
                             .foregroundStyle(.white, incoming ? Color.green : Color.accentColor)
                             .offset(x: 4, y: 4)
                     }
+                    .overlay { if let p = downloading { DownloadPie(progress: p, size: 30) } }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(item.title).lineLimit(1).truncationMode(.middle).foregroundStyle(.primary)
                     HStack(spacing: 4) {
@@ -325,7 +326,6 @@ struct SentRow: View {
                         status
                     }
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                    if let p = downloading { ProgressView(value: p).padding(.top, 2) }
                 }
             }
         }
